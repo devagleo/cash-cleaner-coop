@@ -1,0 +1,9 @@
+# built from coopsteam.cs; shipped in the release archives
+coopsteam.exe
+# what the mod and its helper write at run time
+*.log
+*.tmp
+request.txt
+answer.txt
+join.txt
+debug.txt
