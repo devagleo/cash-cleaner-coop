@@ -5,6 +5,7 @@
 -- host's save has replaced.
 local util = require("coop_util")
 local net = require("coop_net")
+local export = require("coop_export")
 
 local objects = {}
 
@@ -41,14 +42,44 @@ local function visualScaleText(obj)
     return ok and type(scale) == "number" and string.format("%.2f", scale) or ""
 end
 
+-- How dirty, wet or burnt a pile is: floats by gameplay tag that its blueprint draws (UpdateModifiers, on its modifier
+-- component's change event). The component takes them from what the pile holds (the composition's CollectedModifiers,
+-- mixed from the bank), from its own SelfModifiers, or both, by its ModifierScope. The guest's empty copies had none, and
+-- a dirty pile looked clean there (P52, 03.11). "tag=value;..." sorted, "" when none; a later map's value wins.
+local SCOPE_SELF, SCOPE_COMPOSITION = 0, 1 -- EInteractiveObjectModifierScope
+
+local function modifiersText(maps)
+    local values, parts = {}, {}
+    for _, map in ipairs(maps) do
+        map:ForEach(function(key, value) values[key:get().TagName:ToString()] = value:get() end)
+    end
+    for tag, value in pairs(values) do parts[#parts + 1] = string.format("%s=%.3g", tag, value) end
+    table.sort(parts)
+    return table.concat(parts, ";")
+end
+
+local function pileModifiers(obj)
+    local modifier, composition = obj.ModifierObject, obj.CompositionObject
+    if not modifier or not modifier:IsValid() then return "" end
+    local scope, maps = modifier.ModifierScope, {}
+    if scope ~= SCOPE_SELF and composition and composition:IsValid() then
+        maps[#maps + 1] = composition.CollectedModifiers.Modifiers
+    end
+    if scope ~= SCOPE_COMPOSITION then maps[#maps + 1] = modifier.SelfModifiers end
+    return modifiersText(maps)
+end
+
 -- A pile of loose money has no mesh: its size is a sphere radius that the host sets from what the pile holds, and
 -- it shapes both the particle pile and the sensor that aiming hits. The guest's empty copies stay at nothing. The bills
--- its particles show come from what it holds too (see util.denominations): "pile|radius|denominations|visual scale".
+-- its particles show come from what it holds too (see util.denominations), and so does its dirt (pileModifiers):
+-- "pile|radius|denominations|visual scale|modifiers".
 local function pileSignature(obj)
     local ok, radius = pcall(function() return obj.SphereRadius end)
     if not ok or type(radius) ~= "number" then return nil end
     local okBills, bills = pcall(function() return util.denominations(obj.Niagara) end)
-    return string.format("pile|%.2f|%s|%s", radius, okBills and bills or "", visualScaleText(obj))
+    local okMods, mods = pcall(pileModifiers, obj)
+    return string.format("pile|%.2f|%s|%s|%s", radius, okBills and bills or "", visualScaleText(obj),
+        okMods and mods or "")
 end
 
 -- A dynamic material instance goes as its parent with the parameters set on it, "parent{name=value~name=r/g/b/a~
@@ -441,9 +472,31 @@ local function showPileSize(obj)
     pcall(function() obj.WetFX:SetVariableFloat(SPHERE_RADIUS, visual) end)
 end
 
+-- What a replica was given: its own modifiers once its scope is Self, none before (its composition is empty).
+local function replicaModifiers(modifier)
+    return modifier.ModifierScope == SCOPE_SELF and modifiersText({ modifier.SelfModifiers }) or ""
+end
+
+-- The host's modifiers become the replica's own: with the scope Self its component answers with them instead of its
+-- empty composition, and the change event has the pile's own blueprint draw them (dirt, drips) as the host's game does.
+local function showPileModifiers(obj, text)
+    local modifier = obj.ModifierObject
+    if not modifier or not modifier:IsValid() or replicaModifiers(modifier) == text then return end
+    local entries = {}
+    for tag, value in text:gmatch("([^=;]+)=([^;]*)") do
+        entries[#entries + 1] = string.format('((TagName="%s"),%s)', tag, value)
+    end
+    export.import(modifier, "ModifierScope", "Self")
+    export.import(modifier, "SelfModifiers", "(" .. table.concat(entries, ",") .. ")")
+    util.trace("pile modifiers " .. text)
+    modifier:NotifyOnModifiersChanged()
+end
+
 local function applyVisual(obj, signature, loaded)
-    local radiusText, bills, pileScale = signature:match("^pile|([^|]*)|?([^|]*)|?(.*)$")
+    local radiusText, bills, pileScale, mods = signature:match("^pile|([^|]*)|?([^|]*)|?([^|]*)|?(.*)$")
     if radiusText then
+        -- first: the pile's own update on a change of its modifiers may redo its size and bills, set again below
+        pcall(showPileModifiers, obj, mods)
         local radius, current = tonumber(radiusText), obj.SphereRadius
         if radius and type(current) == "number" and math.abs(current - radius) > 0.005 then obj:SetSphereRadius(radius) end
         -- after the radius: the pile's own update may set its particles' bills again (and restarted, they show them)
@@ -656,12 +709,20 @@ local function lookDiffers(comp, signature)
     return false
 end
 
--- A pile's particles get their bills set again by its own update (the replica's has none to set): compared by them.
+-- A pile's particles get their bills set again by its own update (the replica's has none to set), and the guest's own
+-- washer or dryer cycle changes the modifiers it was given: compared by both.
 local function pileDiffers(obj, signature)
-    local bills = signature:match("^pile|[^|]*|([^|]*)")
-    if not bills or bills == "" then return false end
-    local ok, current = pcall(function() return util.denominations(obj.Niagara) end)
-    return ok and current ~= bills
+    local _, bills, _, mods = signature:match("^pile|([^|]*)|?([^|]*)|?([^|]*)|?(.*)$")
+    if not bills then return false end
+    if bills ~= "" then
+        local ok, current = pcall(function() return util.denominations(obj.Niagara) end)
+        if ok and current ~= bills then return true end
+    end
+    local ok, differs = pcall(function()
+        local modifier = obj.ModifierObject
+        return modifier ~= nil and modifier:IsValid() and replicaModifiers(modifier) ~= mods
+    end)
+    return ok and differs == true
 end
 
 local function restoreLook(obj, id)

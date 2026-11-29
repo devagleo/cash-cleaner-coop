@@ -305,9 +305,9 @@ LoopInGameThreadWithDelay(50, function()
     if not ok then log("held source error: " .. tostring(err)) end
 end)
 
--- Every frame the other players' figures move their head, arms and legs (a figure looks its character up by itself), and
--- on the guest the other players' characters tilt their view with their looks (what they hold hangs on it). Errors are
--- logged once: it runs sixty times a second.
+-- Every frame the other players' figures move their head, arms and legs (a figure looks its character up by itself), on
+-- the guest the other players' characters tilt their view with their looks (what they hold hangs on it), and running
+-- conveyors' rollers turn (see machines.spinTick). Errors are logged once: it runs sixty times a second.
 LoopInGameThreadWithDelay(16, function()
     local ok, err = xpcall(avatar.tick, debug.traceback, os.clock())
     if not ok and not session.avatarFailed then
@@ -321,6 +321,11 @@ LoopInGameThreadWithDelay(16, function()
     if not ok and not session.viewFailed then
         session.viewFailed = true
         log("view tilt error: " .. tostring(err))
+    end
+    ok, err = xpcall(machines.spinTick, debug.traceback, os.clock())
+    if not ok and not session.spinFailed then
+        session.spinFailed = true
+        log("conveyor rollers error: " .. tostring(err))
     end
 end)
 

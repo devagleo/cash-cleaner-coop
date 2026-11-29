@@ -54,6 +54,7 @@ local function onPinpointInteract(ctx, object, component)
     if not obj:IsValid() or not comp:IsValid() then return end
     local id = objects.guestIdOf(obj)
     if not id then return end
+    if comp:GetFName():ToString():find("Handle") and hands.togglePull(pawn, obj) then return end -- a cart's handle
     local pc = pawn.Controller
     if pc and pc:IsValid() then net.toHost(pc, "PRESS", id .. " " .. comp:GetFName():ToString()) end
     -- A machine's replica follows the host's state; pressed here too, it would run ahead of the host or start what
@@ -89,6 +90,8 @@ local function onAutoPinpointInteract(ctx)
     local actor, comp = aimedPinpoint(pc)
     local id = actor and objects.guestIdOf(actor)
     if not id then return end
+    -- A cart's handle is taken by the guest's own attachment, not pressed on the host (see hands.togglePull).
+    if comp:GetFName():ToString():find("Handle") and hands.togglePull(pawn, actor) then return end
     net.toHost(pc, "PRESS", id .. " " .. comp:GetFName():ToString())
     if not machines.inertComponent(actor) then return end
     local pinpoint = actor.PinpointInteractionComponent
@@ -142,13 +145,33 @@ local function onContextManipulate(ctx)
     if target then net.toHost(pc, "MANIP", objects.guestIdOf(held) .. " " .. objects.guestIdOf(target)) end
 end
 
+-- What the hands hold, if it is one container replica with an interaction area: the game opens what is in the local
+-- player's hands through its own area, the focus forced to it, and a replica's area never takes that focus here (P56: a
+-- box in the guest's hands would not open or close). Containers only: a speaker or a manual in hand keeps E as it was.
+local areaClass = nil -- a native class: it lives as long as the engine
+
+local function heldArea(pawn)
+    local held, count = nil, 0
+    pawn.PickupComponent.PickedUpObjects:ForEach(function(key) count = count + 1; held = key:get() end)
+    if count ~= 1 or not held:IsValid() or not objects.guestIdOf(held) or not held.ContainerComponent:IsValid() then
+        return nil
+    end
+    areaClass = areaClass or StaticFindObject("/Script/CashCleanerSim.AreaInteractionObjectComponent")
+    for _, element in ipairs(held:K2_GetComponentsByClass(areaClass) or {}) do
+        local ok, area = pcall(function() return element:get() end)
+        if not ok then area = element end
+        if area:IsValid() then return area end
+    end
+    return nil
+end
+
 -- E near something with an interaction area: opening and closing a bag, a box, a machine's door. The game picks the
 -- area in focus by the view, and only for the local player, so the guest names it.
 local function onAutoAreaInteract(ctx)
     local self = ctx:get()
     local pawn = localOwner(self)
     if not pawn then return end
-    local area = self.FocusedAreaInteraction
+    local area = heldArea(pawn) or self.FocusedAreaInteraction
     local id = area:IsValid() and objects.guestIdOf(area:GetOwner())
     local pc = pawn.Controller
     if id and pc and pc:IsValid() then net.toHost(pc, "AREA", id .. " " .. area:GetFName():ToString()) end
@@ -181,9 +204,15 @@ net.on("AREA", function(sender, payload)
     local id, name = payload:match("^(%d+) (%S+)$")
     local obj = id and objects.hostObject(tonumber(id))
     if not obj then return end
+    local inHands = hands.inHandsOf(tonumber(id), sender)
     for _, area in ipairs(util.findAll("AreaInteractionObjectComponent")) do
         if area:GetOwner():GetAddress() == obj:GetAddress() and area:GetFName():ToString() == name then
-            if area:CanInteract(true) then area:Interact(true) end
+            local can = area:CanInteract(true)
+            -- What the guest holds: forced, as the game does for what is in hands (here it is held by no character).
+            if inHands then area:ForceInteract() elseif can then area:Interact(true) end
+            local container = obj.ContainerComponent
+            util.log(string.format("guest used %s%s (could: %s), closed: %s", util.className(obj),
+                inHands and " in its hands" or "", tostring(can), container:IsValid() and tostring(container.bClosed) or "-"))
             return
         end
     end

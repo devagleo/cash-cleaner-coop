@@ -13,8 +13,10 @@
 -- the host's balance and detergent are put back), with the door, the mode, the coins and the detergent. Furnaces: the
 -- lever, the heating and each fire and smoke effect as the host's show them, and the fire's light; the furnace's own
 -- cycle would burn the replicas inside. Conveyors: on or off, the belt's rollers turning; the replica moves nothing on
--- its belt itself (the host's objects move there). Pneumatic mail: whether the system works, and the door. UV lamps:
--- on or off; switched with the lamp in the guest's hands, the host's lamp is switched too.
+-- its belt itself (the host's objects move there); their computer's monitor as the host's game sets it. Pneumatic mail:
+-- whether the system works, the door, a flight and the device's own capsule (the one that flies is the host's,
+-- replicated). The money pig it feeds: its money and goal on its counters. UV lamps: on or off; switched with the lamp
+-- in the guest's hands, the host's lamp is switched too.
 -- The guest's own presses on these machines do nothing locally (see coop_actions): the host acts on them, and the
 -- result comes back here.
 local util = require("coop_util")
@@ -71,6 +73,7 @@ local COUNTER_TIER3 = {
     tape = true,
     redraw = { "UpdateCountAndMoneyOnTheScreen", "RefreshDisplays", "UpdateButtons", "RedrawButtonWidgets",
         "UpdateTapeVisual", "UpdateFakeFilterSwitcherState" },
+    currencySlots = 3, -- each slot counts a currency of its own (see applyCounter)
 }
 local COUNTERS = {
     BP_MoneyCounter_C = COUNTER_TIER1,
@@ -93,15 +96,26 @@ local FURNACES = { BP_Furnace_C = true }
 local CONVEYORS = { BP_Conveyor_C = true }
 local MAILS = { BP_PneumaticMail_C = true }
 local LAMPS = { BP_UVLamp_Big_C = true }
--- Nothing to show but a button, whose press goes to the host.
+-- A button, whose press goes to the host, and the monitor above it (see computerState).
 local CONSOLES = { BP_ConveyorComputer_C = true }
+-- An area's unlock computer (P48): its screen says what the area needs and costs, filled when the computer initializes,
+-- which the replica never does (it showed the widget's placeholders). The host's texts are shown instead, with the
+-- colors the host's screen gave them, its panels and icons (green: enough, red: not); the "requirements" and "cost"
+-- labels are the widget's own.
+local UNLOCKERS = { BP_UnlockComputer_C = true }
+local UNLOCK_SCREEN = { { "Header", "text" }, { "Reputation", "text" }, { "Crypto", "text" },
+    { "RequirementsBorder", "panel" }, { "CostBorder", "panel" }, { "ReputationIcon", "icon" }, { "CryptoIcon", "icon" } }
 -- A mesh of each machine without a button on it: a press of the guest's goes there instead (see inertComponent).
 local INERT_PARTS = { BP_BigWasher_C = "base", BP_Furnace_C = "RootFurnaceMesh", BP_Conveyor_C = "SM_Conveyor",
-    BP_ConveyorComputer_C = "SM_ConveerComputer", BP_PneumaticMail_C = "SM_MailCorpus", BP_UVLamp_Big_C = "StaticMesh" }
+    BP_ConveyorComputer_C = "SM_ConveerComputer", BP_PneumaticMail_C = "SM_MailCorpus", BP_UVLamp_Big_C = "StaticMesh",
+    BP_UnlockComputer_C = "Mesh" }
+-- The money pig the pneumatic mail feeds: its money and goal (P49).
+local PIGS = { BP_MoneyPig_C = true }
+local CAPSULE_UPDATE_FREQUENCY = 60 -- the flying capsule crosses the room in seconds
 
 local function isMachine(class)
     return CYCLE[class] or COUNTERS[class] or SWITCHES[class] or BIG_WASHERS[class] or FURNACES[class] or CONVEYORS[class]
-        or MAILS[class] or LAMPS[class] or CONSOLES[class]
+        or MAILS[class] or LAMPS[class] or CONSOLES[class] or PIGS[class] or UNLOCKERS[class]
 end
 
 local niagaraClass = nil
@@ -132,7 +146,7 @@ end
 
 -- Host ------------------------------------------------------------------------------------------
 
-local host = { sent = {}, list = {}, nextScan = 0, interactions = {}, sentInteractions = {} }
+local host = { sent = {}, list = {}, nextScan = 0, interactions = {}, sentInteractions = {}, monitors = {} }
 
 -- "open,running,elapsed,length", for a dryer "|bills it flies" (see util.denominations)
 local function cycleState(obj, kind, ts)
@@ -200,17 +214,90 @@ local function furnaceState(obj)
         math.floor(obj.SpotFireLight.Intensity / 10 + 0.5) * 10, table.concat(effects, ","))
 end
 
+-- "active,coefficient": the coefficient turns the rollers (see machines.spinTick)
 local function conveyorState(obj)
-    return obj.bActive and "1" or "0"
+    return string.format("%d,%.2f", obj.bActive and 1 or 0, obj.MoveObjectsCoef)
 end
 
--- "system,closed"
+-- "system,closed,running,capsule shown,cap shown"
 local function mailState(obj)
-    return string.format("%d,%d", obj.IsSystemActive and 1 or 0, obj.ContainerObject.bClosed and 1 or 0)
+    return string.format("%d,%d,%d,%d,%d", obj.IsSystemActive and 1 or 0, obj.ContainerObject.bClosed and 1 or 0,
+        obj.bRunning and 1 or 0, obj.SM_MailCapsule:IsVisible() and 1 or 0, obj.SM_MailCapsuleCap:IsVisible() and 1 or 0)
+end
+
+-- The capsule that carries the money up the tube is a plain actor the mail spawns for each flight, not an interactive
+-- object: coop_objects never replicated it and the guest saw nothing leave (P49). Replicated while it flies, the guest
+-- sees the host's capsule, and loses it when the host's game destroys it.
+local function shareCapsule(obj)
+    local capsule = obj.TravelingCapsule
+    if not capsule:IsValid() then return end
+    util.keepClassLoaded(capsule) -- read and written by name
+    if capsule.bReplicates then return end
+    capsule.bAlwaysRelevant = true
+    capsule.NetUpdateFrequency = CAPSULE_UPDATE_FREQUENCY
+    capsule:SetReplicates(true)
+    capsule:SetReplicateMovement(true)
+    capsule:ForceNetUpdate()
+end
+
+-- "money,goal"
+local function pigState(obj)
+    return string.format("%d,%d", obj.CurrentMoneyAmount, obj.MoneyGoal)
+end
+
+local function monitorOf(computer)
+    local widget = computer.Widget:GetUserWidgetObject()
+    if not widget or not widget:IsValid() then return nil end
+    util.keepClassLoaded(widget) -- its Switcher is read by name
+    return widget
+end
+
+-- "pushed,calls,page": the monitor's last SetPushed, how many the host's game made (see hookMonitor), the page shown
+local function computerState(obj, id)
+    local widget = monitorOf(obj)
+    if not widget then error("no monitor widget") end
+    local m = host.monitors[id]
+    return string.format("%d,%d,%d", m and m.pushed and 1 or 0, m and m.calls or 0, widget.Switcher:GetActiveWidgetIndex())
 end
 
 local function lampState(obj)
     return obj.bLightEnabled and "1" or "0"
+end
+
+local function unlockScreenOf(computer)
+    local widget = computer.Widget:GetUserWidgetObject()
+    if not widget or not widget:IsValid() then return nil end
+    util.keepClassLoaded(widget) -- its texts are read by name
+    return widget
+end
+
+local function colorText(c)
+    return string.format("%.3f,%.3f,%.3f,%.3f", c.R, c.G, c.B, c.A)
+end
+
+local function linearColor(text)
+    local r, g, b, a = text:match("^([^,|]+),([^,|]+),([^,|]+),([^,|]+)$")
+    return r and { R = tonumber(r), G = tonumber(g), B = tonumber(b), A = tonumber(a) } or nil
+end
+
+-- One part per UNLOCK_SCREEN element, tab-separated: a text "text|r,g,b,a" (a line break goes as \r), a panel
+-- "r,g,b,a|visibility", an icon "r,g,b,a".
+local function unlockScreenState(obj)
+    local widget = unlockScreenOf(obj)
+    if not widget then error("no screen widget") end
+    local parts = {}
+    for _, element in ipairs(UNLOCK_SCREEN) do
+        local part, kind = widget[element[1]], element[2]
+        if kind == "text" then
+            local text = part:GetText():ToString():gsub("\n", "\r")
+            parts[#parts + 1] = text .. "|" .. colorText(part.ColorAndOpacity.SpecifiedColor)
+        elseif kind == "panel" then
+            parts[#parts + 1] = colorText(part.BrushColor) .. "|" .. part:GetVisibility()
+        else
+            parts[#parts + 1] = colorText(part.ColorAndOpacity)
+        end
+    end
+    return table.concat(parts, "\t")
 end
 
 -- "ID:component,component/pickup component,...;..." of the button interactions a machine registered (see the guest side).
@@ -278,10 +365,17 @@ local function currentStates(world, now)
                 ok, state = pcall(conveyorState, obj)
             elseif MAILS[class] then
                 ok, state = pcall(mailState, obj)
+                pcall(shareCapsule, obj)
             elseif LAMPS[class] then
                 ok, state = pcall(lampState, obj)
+            elseif PIGS[class] then
+                ok, state = pcall(pigState, obj)
+            elseif CONSOLES[class] then
+                ok, state = pcall(computerState, obj, id)
+            elseif UNLOCKERS[class] then
+                ok, state = pcall(unlockScreenState, obj)
             else
-                ok = false -- a console: buttons only
+                ok = false
             end
             if ok then states[id] = state end
             if not host.interactions[id] then
@@ -293,7 +387,37 @@ local function currentStates(world, now)
     return states
 end
 
+-- The monitor changes only through its own SetPushed (it has no other event, animation or tick), which the computer
+-- makes; nobody makes it on the replica (P50). Recorded on the host, made again on the guest. The class stays loaded,
+-- and the hook with it.
+local monitorHooked, nextMonitorLook = false, 0
+
+local function hookMonitor()
+    local computer = util.findAll("BP_ConveyorComputer_C")[1]
+    local widget = computer and monitorOf(computer)
+    if not widget then return end
+    monitorHooked = true
+    local ok, err = pcall(RegisterHook, util.pathOf(widget:GetClass()) .. ":SetPushed", function(ctx, pushed)
+        local self = ctx:get()
+        for _, ref in ipairs(host.list) do
+            local obj = CONSOLES[ref.class] and util.resolve(ref.path, ref.address)
+            local mine = obj and monitorOf(obj)
+            local id = mine and mine:GetAddress() == self:GetAddress() and objects.hostIdOf(obj)
+            if id then
+                local last = host.monitors[id]
+                host.monitors[id] = { pushed = pushed:get() == true, calls = (last and last.calls or 0) + 1 }
+                util.trace("conveyor monitor SetPushed " .. tostring(pushed:get()))
+            end
+        end
+    end)
+    if not ok then util.log("conveyor monitor not hooked: " .. tostring(err)) end
+end
+
 function machines.hostTick(world, guestControllers, now)
+    if not monitorHooked and now >= nextMonitorLook then
+        nextMonitorLook = now + 5.0
+        pcall(hookMonitor)
+    end
     local states = currentStates(world, now)
     local present = {}
     for _, pc in ipairs(guestControllers) do
@@ -340,7 +464,7 @@ end)
 -- id -> { state = the host's state, at = when it came }; id -> what the replica was given; ids whose state the replica
 -- has not been given yet (its replica was not bound when it came) -> since when; id -> the host's button interactions
 -- not given to the replica yet
-local guest = { desired = {}, records = {}, dirty = {}, interactions = {} }
+local guest = { desired = {}, records = {}, dirty = {}, interactions = {}, belts = {} } -- belts: id -> running replica
 local UNBOUND_REPORT = 10.0 -- a state that finds no replica this long goes into the log, once
 
 local primitiveClass = nil
@@ -487,6 +611,19 @@ local function applyCounter(obj, kind, desired, record)
             screen:SetValueSetting(denomination)
         end)
     end
+    -- A slot's currency shows on its screen and its denomination button only when the machine's own setting handler
+    -- runs (HandleCurrencySetting, which also steps it on): the host took the guest's press, the guest's screens kept the
+    -- old currency (P58, 04.11). Each slot's is read back from the index set above and drawn.
+    for slot = 0, (kind.currencySlots or 0) - 1 do
+        pcall(function()
+            local out, screenOut = {}, {}
+            obj:GetCurrencySetting(slot, out)
+            obj:GetScreenWidgetBySlotIndex(slot, screenOut)
+            -- a struct out parameter comes back as its fields in the table itself (the tag's TagName)
+            screenOut.Component:GetUserWidgetObject():SetCurrencySettings({ TagName = out.TagName })
+            obj["Update Denomitaion Btn Currency"](obj, slot) -- the blueprint's own name, spaces and typo included
+        end)
+    end
     record.state = state
 end
 
@@ -576,25 +713,102 @@ local function applyFurnace(obj, desired, record)
     record.lever, record.heating, record.state = lever, heating, desired.state
 end
 
-local function applyConveyor(obj, desired, record)
-    local active = desired.state == "1"
+local function localController()
+    for _, pc in ipairs(util.findAll("PlayerController")) do
+        if pc:IsLocalPlayerController() then return pc end
+    end
+    return nil
+end
+
+-- The rollers turn in the conveyor's own tick (RotateMeshes over RotatingMeshes), and the game switches the tick with
+-- the belt. The replica's tick came on, but its rollers stood (P50): the list is collected when the conveyor initializes,
+-- which a replica never does, and RotateMeshes turns them by MoveObjectsCoef, which also moves what lies on the belt.
+-- That stays the host's to move (the replica's coefficient 0): machines.spinTick turns the rollers with the host's.
+local function applyConveyor(obj, desired, record, id)
+    local active, coef = desired.state:match("^(%d),?([%d%.]*)$")
+    if not active then return end
+    active = active == "1"
+    util.keepClassLoaded(obj) -- spinTick writes its coefficient by name every frame
+    guest.belts[id] = active and { path = util.pathOf(obj), address = obj:GetAddress(), coef = tonumber(coef) or 0 } or nil
     if record.active == active then return end
     obj.MoveObjectsCoef = 0
+    if active and obj.RotatingMeshes:GetArrayNum() == 0 then
+        obj:CollectRotatingMeshes()
+        util.log("conveyor replica collected " .. obj.RotatingMeshes:GetArrayNum() .. " rollers")
+    end
     if active then obj:ActivateConveyorImpl() else obj:StopConveyor() end
+    if obj:IsActorTickEnabled() ~= active then obj:SetActorTickEnabled(active) end
     record.active = active
 end
 
+-- Each SetPushed of the host's monitor is made on the replica's (the text and the blinking are that event's); a page
+-- the host's shows without one seen here is set as is.
+local function applyComputer(obj, desired, record)
+    local pushed, calls, page = desired.state:match("^(%d),(%d+),(%d+)$")
+    if not pushed then return end
+    local widget = monitorOf(obj)
+    if not widget then error("no monitor widget") end
+    if record.calls ~= calls then
+        widget:SetPushed(pushed == "1")
+        record.calls = calls
+    end
+    page = tonumber(page)
+    if record.page ~= page and widget.Switcher:GetActiveWidgetIndex() ~= page then widget.Switcher:SetActiveWidgetIndex(page) end
+    record.page = page
+end
+
+local function applyUnlockScreen(obj, desired, record)
+    if record.state == desired.state then return end
+    local widget = unlockScreenOf(obj)
+    if not widget then error("no screen widget") end
+    local i = 0
+    for value in (desired.state .. "\t"):gmatch("([^\t]*)\t") do
+        i = i + 1
+        local element = UNLOCK_SCREEN[i]
+        local part = element and widget[element[1]]
+        local kind = element and element[2]
+        if kind == "text" then
+            local text, color = value:match("^(.*)|([^|]*)$")
+            color = color and linearColor(color)
+            if color then
+                text = text:gsub("\r", "\n")
+                part:SetText(FText and FText(text) or text)
+                part:SetColorAndOpacity({ SpecifiedColor = color, ColorUseRule = 0 })
+            end
+        elseif kind == "panel" then
+            local color, visibility = value:match("^([^|]*)|(%d+)$")
+            color = color and linearColor(color)
+            if color then
+                part:SetBrushColor(color)
+                if part:GetVisibility() ~= tonumber(visibility) then part:SetVisibility(tonumber(visibility)) end
+            end
+        elseif kind == "icon" then
+            local color = linearColor(value)
+            if color then part:SetColorAndOpacity(color) end
+        end
+    end
+    record.state = desired.state
+end
+
 local function applyMail(obj, desired, record)
-    local system, closed = desired.state:match("^(%d),(%d)$")
+    local system, closed, running, capsule, cap = desired.state:match("^(%d),(%d),?(%d?),?(%d?),?(%d?)$")
     if not system then return end
     system, closed = system == "1", closed == "1"
     obj.IsSystemActive = system
+    obj.bRunning = running == "1" -- the hint reads it; the flight is the host's capsule (shareCapsule)
     -- The host's Close/Open moves the door and the capsule cap together.
     if record.closed ~= closed and obj.ContainerObject.bClosed ~= closed then
         if closed then obj:CloseDoor(); obj:CloseCap() else obj:OpenDoor(); obj:OpenCap() end
         obj.ContainerObject.bClosed = closed
     end
     record.closed = closed
+    -- The device's own capsule shows as the host's does: while the host's flies, the guest saw two.
+    if capsule ~= "" then
+        for name, shown in pairs({ SM_MailCapsule = capsule == "1", SM_MailCapsuleCap = cap == "1" }) do
+            local comp = obj[name]
+            if comp:IsVisible() ~= shown then comp:SetVisibility(shown, false) end
+        end
+    end
     pcall(function() obj:UpdateHintWidgetVisibility() end)
 end
 
@@ -602,6 +816,30 @@ local function applyLamp(obj, desired, record)
     local on = desired.state == "1"
     if record.on ~= on or obj.bLightEnabled ~= on then obj:SetLightEnabled(on) end
     record.on = on
+end
+
+-- The pig's money comes in on the host (AddMoneyStates: bank states the guest has none of): its amount and goal come
+-- from there, and its own counters show them (P49). Only shown here: what reaching a goal sets off (effects, messages,
+-- an achievement) stays the host's game's.
+local function applyPig(obj, desired, record)
+    local money, goal = desired.state:match("^(-?%d+),(-?%d+)$")
+    if not money then return end
+    money, goal = tonumber(money), tonumber(goal)
+    if record.money ~= money or record.goal ~= goal then
+        obj.CurrentMoneyAmount, obj.MoneyGoal = money, goal
+        obj:UpdateCounters()
+        record.money, record.goal = money, goal
+    end
+    -- The counters show while a player looks at the pig (PlayerProximity, its event bound on the replica too); the
+    -- replica's proximity never knew the guest's controller.
+    if not record.proximity then
+        local proximity = obj.PlayerProximity
+        if proximity:IsValid() and not proximity.PlayerController:IsValid() then
+            local pc = localController()
+            if pc then proximity.PlayerController = pc end
+        end
+        record.proximity = true
+    end
 end
 
 -- False while the replica is not bound yet.
@@ -626,11 +864,17 @@ local function apply(id, ts, now)
     elseif FURNACES[class] then
         ok, err = pcall(applyFurnace, obj, guest.desired[id], record)
     elseif CONVEYORS[class] then
-        ok, err = pcall(applyConveyor, obj, guest.desired[id], record)
+        ok, err = pcall(applyConveyor, obj, guest.desired[id], record, id)
     elseif MAILS[class] then
         ok, err = pcall(applyMail, obj, guest.desired[id], record)
     elseif LAMPS[class] then
         ok, err = pcall(applyLamp, obj, guest.desired[id], record)
+    elseif PIGS[class] then
+        ok, err = pcall(applyPig, obj, guest.desired[id], record)
+    elseif CONSOLES[class] then
+        ok, err = pcall(applyComputer, obj, guest.desired[id], record)
+    elseif UNLOCKERS[class] then
+        ok, err = pcall(applyUnlockScreen, obj, guest.desired[id], record)
     end
     if not ok then util.log("machine " .. id .. " (" .. class .. "): " .. tostring(err)) end
     return true
@@ -659,13 +903,6 @@ end)
 -- class stays loaded once a replica of it is bound (see util.keepClassLoaded), and the hook with it.
 local lampHooked, nextLampLook = false, 0
 
-local function localController()
-    for _, pc in ipairs(util.findAll("PlayerController")) do
-        if pc:IsLocalPlayerController() then return pc end
-    end
-    return nil
-end
-
 local function hookLampToggle()
     local lamp = util.findAll("BP_UVLamp_Big_C")[1]
     if not lamp then return end
@@ -681,10 +918,63 @@ local function hookLampToggle()
 end
 
 -- States that came before their replica was bound (or before the time subsystem was known) are applied here.
+-- The boards that close an area off are the level's own actors on each side: the host's unlocker (BP_AreaUnlocker)
+-- drops them and lets them vanish when the area is bought, and nothing of it reached the guest, who kept the wall
+-- (P48). The guest's unlocker does the same once the area is open here: its world event came from the host (see
+-- coop_state), or its computer is gone (the host destroys it after the unlock, and the replica goes with it). Its tick
+-- lets the dropped boards vanish only when it is marked unlocked.
+local AREA_LOOK_INTERVAL = 1.0
+local nextAreaLook = 0
+local areaTags = {} -- unlocker path -> its computer's area tag, remembered while the computer is there
+local kismet = nil -- a native class default object: it lives as long as the engine
+
+-- Not destroyed, nor being destroyed: reading a dying object by name crashed UE4SS (see util.resolve).
+local function alive(obj)
+    kismet = kismet or StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+    return obj:IsValid() and kismet:IsValid(obj)
+end
+
+local function unlockAreas(world)
+    local open = nil
+    for _, unlocker in ipairs(util.findAll("BP_AreaUnlocker_C")) do
+        util.keepClassLoaded(unlocker) -- read by name
+        -- (findAll leaves out what is being destroyed; an unlocker's GetWorld is its sublevel's, not the world's)
+        if not unlocker.bUnlocked then
+            local key = util.pathOf(unlocker)
+            local panel = unlocker.UnlockPanel
+            local hasPanel = alive(panel)
+            if hasPanel then
+                util.keepClassLoaded(panel)
+                areaTags[key] = panel.AreaTag.TagName:ToString()
+            end
+            if not open then
+                open = {}
+                local subsystem = util.findInWorld("WorldStateSubsystem", world)
+                local list = subsystem and subsystem.WorldEvents.GameplayTags or {}
+                for i = 1, #list do open[list[i].TagName:ToString()] = true end
+            end
+            local tag = areaTags[key]
+            if (tag and open[tag]) or not hasPanel then
+                unlocker:HandeUnlock()
+                unlocker.bUnlocked = true
+                util.log("area " .. (tag or key) .. " unlocked here as on the host")
+            end
+        end
+    end
+end
+
 function machines.guestTick(world, now)
     if not lampHooked and now >= nextLampLook then
         nextLampLook = now + 5.0
         pcall(hookLampToggle)
+    end
+    if now >= nextAreaLook then
+        nextAreaLook = now + AREA_LOOK_INTERVAL
+        local ok, err = pcall(unlockAreas, world)
+        if not ok and not guest.areasFailed then
+            guest.areasFailed = true
+            util.log("area unlock: " .. tostring(err))
+        end
     end
     if next(guest.interactions) ~= nil then applyInteractions() end
     if next(guest.dirty) == nil then return end
@@ -712,10 +1002,31 @@ function machines.inertComponent(obj)
     return nil
 end
 
+-- Every frame on the guest (see main.lua): the running belts' rollers turned as the host's turn — RotateMeshes with the
+-- host's coefficient for the call, 0 again after it (the replica's own tick moves nothing).
+local lastSpin = nil
+
+function machines.spinTick(now)
+    local dt = lastSpin and math.min(0.1, now - lastSpin) or 0
+    lastSpin = now
+    if dt <= 0 then return end
+    for id, belt in pairs(guest.belts) do
+        local obj = util.resolve(belt.path, belt.address)
+        if not obj then
+            guest.belts[id] = nil
+        elseif belt.coef > 0 then
+            obj.MoveObjectsCoef = belt.coef
+            obj:RotateMeshes(dt)
+            obj.MoveObjectsCoef = 0
+        end
+    end
+end
+
 function machines.reset()
-    host.sent, host.list, host.nextScan, host.interactions, host.sentInteractions = {}, {}, 0, {}, {}
-    guest.desired, guest.records, guest.dirty, guest.interactions = {}, {}, {}, {}
-    timeSubsystem = nil
+    host.sent, host.list, host.nextScan, host.interactions, host.sentInteractions, host.monitors = {}, {}, 0, {}, {}, {}
+    guest.desired, guest.records, guest.dirty, guest.interactions, guest.belts = {}, {}, {}, {}, {}
+    timeSubsystem, lastSpin = nil, nil
+    guest.areasFailed, areaTags, nextAreaLook = nil, {}, 0
 end
 
 return machines

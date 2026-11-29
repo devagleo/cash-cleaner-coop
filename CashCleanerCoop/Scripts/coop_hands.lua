@@ -35,6 +35,28 @@ local function numbers(text)
     return list
 end
 
+-- Quaternions as Unreal's FQuat (A * B turns by B, then A); rotatorOf is FQuat::Rotator.
+local function quatOf(q) return { X = q.X, Y = q.Y, Z = q.Z, W = q.W } end
+local function quatInverse(q) return { X = -q.X, Y = -q.Y, Z = -q.Z, W = q.W } end
+local function quatMul(a, b)
+    return { X = a.W * b.X + a.X * b.W + a.Y * b.Z - a.Z * b.Y, Y = a.W * b.Y - a.X * b.Z + a.Y * b.W + a.Z * b.X,
+        Z = a.W * b.Z + a.X * b.Y - a.Y * b.X + a.Z * b.W, W = a.W * b.W - a.X * b.X - a.Y * b.Y - a.Z * b.Z }
+end
+local function yawQuat(yaw)
+    local half = math.rad(yaw) / 2
+    return { X = 0, Y = 0, Z = math.sin(half), W = math.cos(half) }
+end
+local function rotatorOf(q)
+    local test = q.Z * q.X - q.W * q.Y
+    local yaw = math.deg(math.atan(2 * (q.W * q.Z + q.X * q.Y), 1 - 2 * (q.Y * q.Y + q.Z * q.Z)))
+    if math.abs(test) > 0.4999995 then
+        local sign = test > 0 and 1 or -1
+        return { Pitch = 90 * sign, Yaw = yaw, Roll = sign * yaw - math.deg(2 * math.atan(q.X, q.W)) }
+    end
+    return { Pitch = math.deg(math.asin(2 * test)), Yaw = yaw,
+        Roll = math.deg(math.atan(-2 * (q.W * q.X + q.Y * q.Z), 1 - 2 * (q.X * q.X + q.Y * q.Y))) }
+end
+
 local function heldList(pick)
     local list = {}
     pick.PickedUpObjects:ForEach(function(key)
@@ -193,6 +215,30 @@ local function takeHandover(pick)
     if single then pick:Pickup(replicas, 0, true) else pick:Grab(replicas) end
 end
 
+-- The host joined what these hands held into something else and they hold nothing now (see combineFor): the copy leaves
+-- the hands. Found by its id when the word comes, before the host's object goes back to its pool and the id with it.
+local releases = {} -- { path, address } of copies to let go of
+
+net.on("RELEASE", function(_, payload)
+    local obj = objects.guestObject(tonumber(payload) or -1)
+    if obj then releases[#releases + 1] = { path = util.pathOf(obj), address = obj:GetAddress() } end
+end)
+
+local function takeReleases(pick)
+    for _, ref in ipairs(releases) do
+        local obj = util.resolve(ref.path, ref.address)
+        if obj then
+            for _, held in ipairs(heldList(pick)) do
+                if held:GetAddress() == obj:GetAddress() then
+                    pick:Drop(obj, false, true, REPLACED, false)
+                    pcall(function() obj:SetSimulatePhysics(false) end)
+                end
+            end
+        end
+    end
+    releases = {}
+end
+
 -- Positions go out only when they change and at most MOVE_BUDGET bytes a tick, longest unsent first: the connection
 -- carries 100 KB/s, and a hundred objects every tick would fill it and starve the character's own movement updates
 -- (the server stopped moving the guest). A big bundle catches up over a few ticks.
@@ -207,6 +253,13 @@ end
 local homes = {} -- id -> where a replica lay when the hands took it
 local lastHeld = {} -- id -> its transform in the hands at the last tick
 local wasPreviewing = false
+
+-- A throw (T): a replica takes no velocity and has not the host's mass, so its DROP went out still and the host let the
+-- object fall from the hand (P51). What leaves the hands within a second of the game's Throw goes as "t" with how long
+-- T was held and the view; the host throws its own object (see throwVelocity).
+local THROW_WINDOW = 1.0
+local throwing = nil -- { ids, deadline, text = "aim pitch yaw", used }
+local aimStarted = nil
 
 -- Let go of with the drop preview on (right mouse button held), an object is put down where the preview showed it. The
 -- host's game carries what it holds out to where the player looks, level, and lets it fall from there, its dotted line
@@ -274,15 +327,20 @@ function hands.previewTick(pc)
     end
     previewPressed = false
     local view = pc.PlayerCameraManager:GetCameraRotation()
+    -- The rotate inputs turn the pickup's DropPreviewRotation (P51: the preview kept the object level at its yaw, and the
+    -- guest's rotating did nothing); the turn given since the preview began goes on top of the yaw against the view.
+    local turn = quatOf(pick.DropPreviewRotation)
+    -- never set by the game (a zeroed FQuat): no turn, or the object would face the world's yaw 0
+    if turn.X ^ 2 + turn.Y ^ 2 + turn.Z ^ 2 + turn.W ^ 2 < 1e-6 then turn = { X = 0, Y = 0, Z = 0, W = 1 } end
     if not preview or not preview.carried or preview.address ~= obj:GetAddress() then
         local root = obj:K2_GetRootComponent()
         local l, r = root.RelativeLocation, root.RelativeRotation
         preview = { id = objects.guestIdOf(obj), address = obj:GetAddress(), carried = true,
-            yaw = obj:K2_GetActorRotation().Yaw - view.Yaw, location = { X = l.X, Y = l.Y, Z = l.Z },
-            rotation = { Pitch = r.Pitch, Yaw = r.Yaw, Roll = r.Roll } }
+            yaw = obj:K2_GetActorRotation().Yaw - view.Yaw, untouched = quatInverse(turn),
+            location = { X = l.X, Y = l.Y, Z = l.Z }, rotation = { Pitch = r.Pitch, Yaw = r.Yaw, Roll = r.Roll } }
     end
-    local yaw = view.Yaw + preview.yaw
-    obj:K2_SetActorRotation({ Pitch = 0, Yaw = yaw, Roll = 0 }, false)
+    local rotation = rotatorOf(quatMul(quatMul(yawQuat(view.Yaw), quatMul(turn, preview.untouched)), yawQuat(preview.yaw)))
+    obj:K2_SetActorRotation(rotation, false)
     local body = state.PickupBody
     if not body:IsValid() then body = obj:K2_GetRootComponent() end
     local origin, extent, radius = {}, {}, {}
@@ -292,7 +350,7 @@ function hands.previewTick(pc)
     obj:K2_SetActorLocation({ X = center.X - origin.X + at.X, Y = center.Y - origin.Y + at.Y, Z = center.Z - origin.Z + at.Z },
         false, {}, true)
     local now = obj:K2_GetActorLocation()
-    preview.spot = { X = now.X, Y = now.Y, Z = now.Z, yaw = yaw }
+    preview.spot = { X = now.X, Y = now.Y, Z = now.Z, pitch = rotation.Pitch, yaw = rotation.Yaw, roll = rotation.Roll }
 end
 
 function hands.previewing()
@@ -357,17 +415,51 @@ local function showBills(pawn, current)
     if widget:IsValid() and widget.MoneyNumberInHand ~= bills.count then widget:UpdateMoneyCount(bills.count) end
 end
 
+-- P54 probe: what each pickup check says about the replica under the crosshair, once per class, when the game here sees
+-- nothing to pick up there (always for both block classes, to compare): a block wrapped in cling film would not come up.
+local PROBE_CLASSES = { BP_MoneyWrappedBlock_C = true, BP_MoneyBlock_C = true }
+local probed = {}
+
+local function probePickup(pc, pick)
+    if #heldList(pick) > 0 then return end
+    local obj = partial.aimed(pc)
+    local id = obj and obj:IsValid() and objects.guestIdOf(obj)
+    local name = id and util.className(obj)
+    if not name or probed[name] or not (PROBE_CLASSES[name] or not pick.bThereIsSomethingToPickUp) then return end
+    probed[name] = true
+    local function ask(f) local ok, v = pcall(f); return ok and tostring(v) or "error" end
+    local comp, root, parent = obj.PickupComponent, obj:K2_GetRootComponent(), obj:GetAttachParentActor()
+    local parentId = parent:IsValid() and objects.guestIdOf(parent)
+    util.log(string.format("pickup probe %s id=%d ready=%s flags=%s parent=%s/%s init=%s frozen=%s blocked=%s held=%s "
+        .. "canBe=%s canPickup=%s heavy=%s rule=%s forceGrab=%s root=%s %s c%s actor=%s", name, id,
+        tostring(pick.bThereIsSomethingToPickUp), tostring(partial.flagsOf(id)),
+        parent:IsValid() and util.className(parent) or "-", tostring(parentId and partial.flagsOf(parentId)),
+        ask(function() return obj.bInitialized end), ask(function() return obj:IsFrozen() end),
+        ask(function() return comp.bPickUpBlocked end), ask(function() return comp:IsPickedUp() end),
+        ask(function() return comp:CanBePickedUp() end), ask(function() return pick:CanPickup(obj, false, true) end),
+        ask(function() return comp:CanBeHeavyLifted() end), ask(function() return comp.PartialPickupRule end),
+        ask(function() return comp.bForceGrabOnSinglePickup end), util.className(root),
+        ask(function() return root:GetCollisionProfileName():ToString() end),
+        ask(function() return root:GetCollisionEnabled() end), ask(function() return obj:GetActorEnableCollision() end)))
+end
+
 function hands.guestTick(pc)
     guestMode = true
+    if throwing and os.clock() > throwing.deadline then
+        if not throwing.used then util.log("the game here threw nothing on T") end
+        throwing = nil
+    end
     local pawn = pc.Pawn
     if not pawn or not pawn:IsValid() then return end
     local current, pick = heldNow(pawn)
     local released = {}
     if pick:IsValid() then
         if handover then takeHandover(pick) end
+        if #releases > 0 then takeReleases(pick) end
         released = carryGrabbed(pick, current)
         holdLikeHost(pick)
         hands.previewTick(pc)
+        pcall(probePickup, pc, pick)
     end
     -- Only the counter: what goes wrong there must not stop the hands, nor fill the log 20 times a second.
     local shown, err = pcall(showBills, pawn, current)
@@ -409,6 +501,12 @@ function hands.guestTick(pc)
         if not current[address] then
             local obj = objects.guestObject(id)
             local entry = obj and (id .. " " .. transformText(obj) .. " " .. velocityText(obj)) or tostring(id)
+            -- Gone into the game's pool here (hidden, or far below the hand): the host put a guest's box at Z -1039, under
+            -- the floor (04.11, in play). Such a drop goes out from the hand, still.
+            local hand = lastHeld[id] and numbers(lastHeld[id])
+            if obj and hand and (obj.bHidden or obj:K2_GetActorLocation().Z < hand[3] - 300) then
+                entry = id .. " " .. lastHeld[id] .. " 0 0 0 0 0 0"
+            end
             -- Let go of over a table, the game here puts the replica back where it was taken from (it will not drop onto
             -- an uninitialized table, it seems), and the host put its object back there too: a roll of tape would not
             -- stay on a table. Such a drop goes out from where the hand let go of it.
@@ -423,9 +521,13 @@ function hands.guestTick(pc)
                 end
             end
             local spot = preview and preview.id == id and preview.spot
-            if placing and not released[address] then
+            if obj and throwing and throwing.ids[id] then
+                entry = "t " .. entry .. " " .. throwing.text
+                throwing.used = true
+            elseif placing and not released[address] then
                 if spot then
-                    entry = string.format("a %d %.2f %.2f %.2f 0 %.2f 0", id, spot.X, spot.Y, spot.Z, spot.yaw)
+                    entry = string.format("a %d %.2f %.2f %.2f %.2f %.2f %.2f", id, spot.X, spot.Y, spot.Z, spot.pitch,
+                        spot.yaw, spot.roll)
                 else
                     local target = placeTarget(pc)
                     entry = string.format("p %d %.2f %.2f %.2f 0 %.2f 0", id, target.X, target.Y, target.Z,
@@ -549,7 +651,69 @@ end)
 local PLACE_LIFT = 5 -- put this much above the point the guest looked at, then let down onto what is below
 local PLACE_DEPTH = 200
 
-local function drop(sender, v, mode)
+-- A guest's throw the game's way: along its view raised by ThrowPitch, as fast as the pickup's ThrowStrengthFromMass
+-- gives for the host object's mass times ThrowStrengthScaleFromTime for the charge, tumbling by the angular curves
+-- (measured 29.11: 957/s, as the host's own throw of the same box). The curves are soft references the game loads at its
+-- own first throw: before the host's first one they were not there, and the guest's throws only fell (0/s). Found or
+-- loaded by their paths once per message (not kept); without them, the replica's velocity.
+local THROW_CURVES = { "ThrowStrengthFromMass", "ThrowStrengthScaleFromTime", "ThrowAngularSpeedFromMass",
+    "ThrowAngularSpeedScaleFromTime" }
+
+local function throwCurves(sender)
+    local found = {}
+    local pick = sender.Pawn.PickupComponent
+    for _, field in ipairs(THROW_CURVES) do
+        pcall(function()
+            local path = systemLibrary():Conv_SoftObjectReferenceToString(pick[field]):ToString()
+            if path == "" then return end
+            local curve = StaticFindObject(path)
+            if not curve:IsValid() then curve = LoadAsset(path) end
+            if curve and curve:IsValid() then found[field] = curve end
+        end)
+    end
+    return found
+end
+
+local function curveAt(curves, name, x)
+    local curve = curves and curves[name]
+    if not curve or not curve:IsValid() or type(x) ~= "number" then return nil end
+    local ok, value = pcall(function() return curve:GetFloatValue(x) end)
+    return ok and type(value) == "number" and value or nil
+end
+
+local function throwVelocity(sender, obj, curves, aim, pitch, yaw, linear, angular)
+    local okMass, mass = pcall(function() return obj:GetMass() end)
+    local strength = okMass and curveAt(curves, "ThrowStrengthFromMass", mass)
+    local scale = curveAt(curves, "ThrowStrengthScaleFromTime", aim)
+    if not strength or not scale then return linear, angular end
+    local raise = 0
+    pcall(function() raise = sender.Pawn.PickupComponent.ThrowPitch end)
+    local p, h, speed = math.rad(pitch + raise), math.rad(yaw), strength * scale
+    local spin = (curveAt(curves, "ThrowAngularSpeedFromMass", mass) or 0)
+        * (curveAt(curves, "ThrowAngularSpeedScaleFromTime", aim) or 0)
+    return { X = math.cos(p) * math.cos(h) * speed, Y = math.cos(p) * math.sin(h) * speed, Z = math.sin(p) * speed },
+        { X = -math.sin(h) * spin, Y = math.cos(h) * spin, Z = 0 } -- about the view's right axis
+end
+
+-- On the body the game simulates, once it simulates (on a kinematic body the velocity is lost). A throw lets players
+-- through for a moment, as the game's does, or the object would hit the guest's own character here.
+local function launch(obj, linear, angular, thrown)
+    local ok, body = pcall(function() return obj:GetSimulationRoot() end)
+    if not ok or not body or not body:IsValid() then body = obj:K2_GetRootComponent() end
+    pcall(function()
+        if thrown and not body:IsSimulatingPhysics(NONE) then body:SetSimulatePhysics(true) end
+        body:SetPhysicsLinearVelocity(linear, false, NONE)
+        body:SetPhysicsAngularVelocityInDegrees(angular, false, NONE)
+    end)
+    if thrown then
+        pcall(function()
+            local collision = obj.CollisionComponent
+            collision:ScheduleNoPlayerCollisionInterval(collision.NoPlayerCollisionOnThrowInterval)
+        end)
+    end
+end
+
+local function drop(sender, v, mode, curves)
     local id = v[1]
     local obj = objects.hostObject(id)
     if owned[id] ~= sender:GetAddress() then
@@ -560,7 +724,8 @@ local function drop(sender, v, mode)
     -- what its own preview carried out; it falls from there along the dotted line. A stack let down onto the floor of an
     -- empty box from there went through it to the ground: nothing in the box stopped the sweep.
     if mode == "a" and obj and #v >= 7 then
-        obj:K2_SetActorLocationAndRotation({ X = v[2], Y = v[3], Z = v[4] }, { Pitch = 0, Yaw = v[6], Roll = 0 }, false, {}, true)
+        obj:K2_SetActorLocationAndRotation({ X = v[2], Y = v[3], Z = v[4] }, { Pitch = v[5], Yaw = v[6], Roll = v[7] }, false,
+            {}, true)
         util.log(string.format("guest placed %s at %.0f %.0f %.0f", util.className(obj), v[2], v[3], v[4]))
         release(id, obj, true)
         return
@@ -586,22 +751,24 @@ local function drop(sender, v, mode)
     if obj and #v >= 13 then
         obj:K2_SetActorLocationAndRotation({ X = v[2], Y = v[3], Z = v[4] },
             { Pitch = v[5], Yaw = v[6], Roll = v[7] }, false, {}, true)
-        util.log(string.format("guest dropped %s at %.0f %.0f %.0f", util.className(obj), v[2], v[3], v[4]))
     end
     release(id, obj)
     if obj and #v >= 13 then
-        local root = obj:K2_GetRootComponent()
-        pcall(function()
-            root:SetPhysicsLinearVelocity({ X = v[8], Y = v[9], Z = v[10] }, false, NONE)
-            root:SetPhysicsAngularVelocityInDegrees({ X = v[11], Y = v[12], Z = v[13] }, false, NONE)
-        end)
+        local thrown = mode == "t" and #v >= 16
+        local linear, angular = { X = v[8], Y = v[9], Z = v[10] }, { X = v[11], Y = v[12], Z = v[13] }
+        if thrown then linear, angular = throwVelocity(sender, obj, curves, v[14], v[15], v[16], linear, angular) end
+        launch(obj, linear, angular, thrown)
+        util.log(string.format("guest %s %s at %.0f %.0f %.0f, %.0f/s", thrown and "threw" or "dropped",
+            util.className(obj), v[2], v[3], v[4], math.sqrt(linear.X ^ 2 + linear.Y ^ 2 + linear.Z ^ 2)))
     end
 end
 
 net.on("DROP", function(sender, payload)
+    local curves = nil -- looked up once per message
     for entry in payload:gmatch("[^;]+") do
-        local mode, rest = entry:match("^([ap]) (.*)$")
-        drop(sender, numbers(rest or entry), mode)
+        local mode, rest = entry:match("^([apt]) (.*)$")
+        if mode == "t" then curves = curves or throwCurves(sender) end
+        drop(sender, numbers(rest or entry), mode, curves)
     end
 end)
 
@@ -630,12 +797,16 @@ net.on("ATTACH", function(sender, payload)
         return
     end
     pawn.PhysicsAttachComponent:AttachObject(obj, FName(socket))
+    util.log("guest takes " .. util.className(obj) .. " by " .. socket)
 end)
 
 net.on("DETACH", function(sender, payload)
     local obj = objects.hostObject(tonumber(payload))
     local pawn = sender.Pawn
-    if obj and pawn and pawn:IsValid() and pulledBy(pawn, obj) then pawn.PhysicsAttachComponent:DetachObject() end
+    if obj and pawn and pawn:IsValid() and pulledBy(pawn, obj) then
+        pawn.PhysicsAttachComponent:DetachObject()
+        util.log("guest lets go of " .. util.className(obj))
+    end
 end)
 
 -- Part of a container, a washer, a cart or a pile (see coop_partial): the object's own handler takes it out by the
@@ -727,7 +898,7 @@ local function combine(heldId, held, other)
     if after[held:GetAddress()] then
         objects.refreshVisual(heldId)
         util.log("guest combined " .. names .. ", still holds " .. util.className(held))
-        return true, nil
+        return true, nil, false
     end
     local now = after[other:GetAddress()] and other or nil
     for address, obj in pairs(after) do
@@ -736,7 +907,7 @@ local function combine(heldId, held, other)
     unmarkHeld(heldId, nil)
     owned[heldId], hadCollision[heldId], handedAt[heldId] = nil, nil, nil
     util.log("guest combined " .. names .. ", holds " .. (now and util.className(now) or "nothing") .. " now")
-    return true, now
+    return true, now, true
 end
 
 -- What the host took out for a guest goes to its hands. Picked up with one thing in hand, it joins that, as the game's
@@ -746,9 +917,12 @@ local function giveToGuest(sender, mode, results)
     local held = heldId and objects.hostObject(heldId)
     local replaces = nil
     if held then
-        local combined, now = combine(heldId, held, results[1])
+        local combined, now, gone = combine(heldId, held, results[1])
         if combined then
-            if not now then return end -- it went into what is in hand
+            if not now then -- it went into what is in hand, or both into nothing the hand holds
+                if gone then net.toGuest(sender, "RELEASE", tostring(heldId)) end
+                return
+            end
             results, replaces = { now }, heldId
         end
     end
@@ -790,6 +964,11 @@ local function trayTakeFor(sender, trayId)
     if not sensor or not sensor:IsValid() then return end
     local world = tray:GetWorld()
     local before = liveObjects(world)
+    -- While the host's hands hold something the sensor still says yes but hands out nothing (P57: "took 0"): that leaves
+    -- them for the moment of the take and comes back after it.
+    local pick = hostPawn and hostPawn:IsValid() and hostPawn.PickupComponent
+    local held = pick and heldList(pick) or {}
+    for _, obj in ipairs(held) do pick:Drop(obj, false, true, REPLACED, false) end
     sensor:Pickup({ tray:K2_GetRootComponent() })
     local made = {}
     for address, obj in pairs(liveObjects(world)) do
@@ -798,7 +977,18 @@ local function trayTakeFor(sender, trayId)
     for _, obj in ipairs(made) do
         if heldBy(hostPawn, obj) then hostPawn.PickupComponent:Drop(obj, false, true, REPLACED, false) end
     end
-    util.log("guest took " .. #made .. " object(s) from " .. util.className(counter))
+    if #held == 1 then pick:Pickup(held, 0, true) elseif #held > 1 then pick:Grab(held) end
+    -- Nothing made (P57, 04.11: fifteen clicks on a Tier2 tray, nothing out): what the sensor answers and what the host's
+    -- own hands hold, which it serves.
+    local why = ""
+    if #made == 0 then
+        pcall(function()
+            local can = sensor:CanPickup({ tray:K2_GetRootComponent() })
+            why = string.format(" (can: %s, host holds %d)", tostring(can), #heldList(hostPawn.PickupComponent))
+        end)
+    end
+    if #held > 0 then why = why .. ", the host's " .. #held .. " held object(s) put back" end
+    util.log("guest took " .. #made .. " object(s) from " .. util.className(counter) .. why)
     giveToGuest(sender, "p", made)
 end
 
@@ -820,11 +1010,15 @@ local function combineFor(sender, heldId, targetId)
         util.log("guest's combination of " .. heldId .. " with " .. targetId .. " refused: not in its hand, or taken")
         return
     end
-    local combined, now = combine(heldId, held, target)
+    local combined, now, gone = combine(heldId, held, target)
     if not combined then
         util.log("guest's " .. util.className(held) .. " does not combine with " .. util.className(target))
     elseif now then
         handOverNow(sender, "p", { now }, heldId)
+    elseif gone then
+        -- The held object went into the other one and the hand holds nothing now (two tape rolls joined): the copy in the
+        -- guest's hand is let go of there; it stayed in the hand hidden and blocked the next pickup (29.11).
+        net.toGuest(sender, "RELEASE", tostring(heldId))
     end
     return combined
 end
@@ -1201,6 +1395,37 @@ local function registerPickupHooks()
     end)
 end
 
+-- A cart's handle: the replica lacks the cart's handle interaction (registered when it initializes), and the host
+-- running the press ran the cart's own handler, which took the host's character, not the guest's (P55, 04.11). The
+-- guest's own physics attachment takes it or lets go instead; its hooks below have the host's copy of the guest pull
+-- the real cart (P6). Returns whether it did.
+local PULL_SOCKET = FName("Handle")
+
+function hands.togglePull(pawn, obj)
+    local ok, attachable = pcall(function() return obj.PhysicsAttachComponent:IsValid() end)
+    if not ok or not attachable then return false end
+    local before = pawn.PhysicsAttachComponent.AttachedObject
+    local wasPulling = before:IsValid() and before:GetAddress() == obj:GetAddress()
+    ExecuteInGameThread(function() -- after the game's own call
+        if not pawn:IsValid() or not obj:IsValid() then return end
+        local attach = pawn.PhysicsAttachComponent
+        local current = attach.AttachedObject
+        local pulling = current:IsValid() and current:GetAddress() == obj:GetAddress()
+        if pulling ~= wasPulling then return end -- the game here did it itself
+        if pulling then
+            attach:DetachObject()
+        elseif not current:IsValid() and #heldList(pawn.PickupComponent) == 0 then
+            attach:AttachObject(obj, PULL_SOCKET)
+        end
+    end)
+    return true
+end
+
+-- Whether what id is the host's object of is in that guest's hands (see coop_actions' AREA).
+function hands.inHandsOf(id, sender)
+    return owned[id] == sender:GetAddress()
+end
+
 -- The guest's own physics attachment holds a kinematic replica that only follows the host, so attaching and
 -- letting go are passed to the host.
 local function isOwnAttach(comp)
@@ -1214,6 +1439,25 @@ function hands.registerHooks()
         if not guestMode then return end
         local owner = ctx:get():GetOwner()
         if owner:IsValid() and owner:IsLocallyControlled() then previewPressed = true end
+    end)
+    RegisterHook("/Script/CashCleanerSim.PickupCharacterComponent:Aim", function(ctx)
+        if isOwnPickup(ctx:get()) then aimStarted = os.clock() end
+    end)
+    -- Before the game's Throw: what is thrown, how long T was held (AimTime, else since Aim), where the guest looks.
+    RegisterHook("/Script/CashCleanerSim.PickupCharacterComponent:Throw", function(ctx)
+        local pick = ctx:get()
+        if not isOwnPickup(pick) then return end
+        local ids = {}
+        for _, obj in ipairs(heldList(pick)) do
+            local id = objects.guestIdOf(obj)
+            if id then ids[id] = true end
+        end
+        local aim = pick.AimTime
+        if (type(aim) ~= "number" or aim <= 0) and aimStarted then aim = os.clock() - aimStarted end
+        aimStarted = nil
+        local view = pick:GetOwner().Controller.PlayerCameraManager:GetCameraRotation()
+        throwing = { ids = ids, deadline = os.clock() + THROW_WINDOW,
+            text = string.format("%.2f %.2f %.2f", aim or 0, view.Pitch, view.Yaw) }
     end)
     RegisterHook("/Script/CashCleanerSim.PhysicsAttachCharacterComponent:AttachObject", function(ctx, object, socket)
         local comp = ctx:get()
@@ -1236,10 +1480,11 @@ end
 function hands.reset()
     held, owned, hadCollision, carried, previewing, sentMove = {}, {}, {}, {}, false, {}
     wasPreviewing, guestMode, homes, lastHeld, preview, previewPressed = false, false, {}, {}, nil, false
-    handedAt, markedHeld, handover, successors = {}, {}, nil, {}
+    handedAt, markedHeld, handover, successors, releases = {}, {}, nil, {}, {}
     combo, sentCombos = { held = nil, ids = {} }, {}
     bills, sentBills = nil, {}
     taken, sentTaken = {}, {}
+    throwing, aimStarted, probed = nil, nil, {}
 end
 
 return hands

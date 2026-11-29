@@ -289,20 +289,71 @@ local function bagOpen(pawn)
     return false
 end
 
+-- A stand-in in its slot's mirrored look. The address remembers which slot it was painted as: a pooled stand-in comes
+-- back as another one.
+local function paintStandIn(obj, force)
+    if not obj:IsValid() then return end
+    local guid = guidText(obj.UniqueID)
+    local info = guest.mirror[guid]
+    if not info or info.visual == "" or (not force and guest.painted[obj:GetAddress()] == guid) then return end
+    objects.applyVisual(obj, info.visual)
+    guest.painted[obj:GetAddress()] = guid
+end
+
 local function paintShownItems(world)
     local sub = util.findInWorld("InteractiveObjectSubsystem", world)
     if not sub then return end
     for _, listName in ipairs({ "VisualObjectsList", "ObjectsList" }) do
-        sub[listName]:ForEach(function(_, element)
-            local obj = element:get()
-            if obj:IsValid() and not guest.painted[obj:GetAddress()] then
-                local info = guest.mirror[guidText(obj.UniqueID)]
-                if info and info.visual ~= "" then
-                    objects.applyVisual(obj, info.visual)
-                    guest.painted[obj:GetAddress()] = true
-                end
-            end
+        sub[listName]:ForEach(function(_, element) paintStandIn(element:get(), false) end)
+    end
+end
+
+-- The bag's view while its handler has one; its stand-ins are its Objects. Fields read by name: the classes are kept.
+local function shownInventory(pawn)
+    local handler = pawn.InventoryHandler
+    if not handler or not handler:IsValid() then return nil end
+    util.keepClassLoaded(handler)
+    local inventory = handler.Inventory
+    if not inventory or not inventory:IsValid() then return nil end
+    util.keepClassLoaded(inventory)
+    return inventory
+end
+
+local function paintInventory(inventory, force)
+    inventory.Objects:ForEach(function(_, element) paintStandIn(element:get(), force) end)
+end
+
+-- Painted only on the 250 ms tick once the bag's state showed, the stand-ins stood in their default looks for up to a
+-- second (P53, 03.11). Hooks on blueprint functions run after the body: the stand-ins the view has just drawn are
+-- painted before a frame shows them. Registered once their classes are known (and kept): for the life of the game.
+local bagHooks = { open = false, draw = false }
+
+local function onBagDrawn(inventory)
+    if not guest.active or #guest.order == 0 or not inventory:IsValid() then return end
+    util.keepClassLoaded(inventory) -- before its Objects are read by name (the opening's hook may come first)
+    local ok, err = pcall(paintInventory, inventory, true)
+    if not ok and not guest.paintFailed then
+        guest.paintFailed = true
+        util.log("bag: painting the shown items failed: " .. tostring(err))
+    end
+end
+
+local function hookBag(pawn, inventory)
+    local handler = pawn.InventoryHandler
+    if not bagHooks.open and handler and handler:IsValid() then
+        bagHooks.open = true
+        local ok, err = pcall(RegisterHook, util.pathOf(handler:GetClass()) .. ":OpenInventory", function(ctx)
+            local view = ctx:get().Inventory
+            if view and view:IsValid() then onBagDrawn(view) end
         end)
+        if not ok then util.log("bag: no hook on OpenInventory: " .. tostring(err)) end
+    end
+    if not bagHooks.draw and inventory then
+        bagHooks.draw = true
+        local ok, err = pcall(RegisterHook, util.pathOf(inventory:GetClass()) .. ":DrawObjects", function(ctx)
+            onBagDrawn(ctx:get())
+        end)
+        if not ok then util.log("bag: no hook on DrawObjects: " .. tostring(err)) end
     end
 end
 
@@ -322,13 +373,21 @@ function bag.guestTick(world, pawn)
         applyMirror(world, pawn)
     end
     if guest.giveId then takeGivenReplica(pawn) end
-    if #guest.order > 0 and bagOpen(pawn) then paintShownItems(world) end
+    if #guest.order == 0 then return end
+    local ok, inventory = pcall(shownInventory, pawn)
+    if ok then pcall(hookBag, pawn, inventory) end
+    -- What the hooks did not see (a stand-in made after the drawing) is painted on the tick, as before.
+    if ok and inventory then
+        pcall(paintInventory, inventory, false)
+    elseif bagOpen(pawn) then
+        paintShownItems(world)
+    end
 end
 
 function bag.reset()
     host.info, host.sent, host.pendingGive, host.pendingTakes = {}, {}, {}, {}
     guest.order, guest.mirror, guest.dirty, guest.painted, guest.giveId, guest.giveAt, guest.active = {}, {}, false, {}, nil, 0, false
-    guest.pushed = {}
+    guest.pushed, guest.paintFailed = {}, nil
 end
 
 return bag

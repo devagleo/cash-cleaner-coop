@@ -137,6 +137,11 @@ function partial.trayTarget(pc)
     return id and flags[id] and flags[id]:find("s", 1, true) and id or nil
 end
 
+-- What the host flagged an id with (see the P54 probe in coop_hands).
+function partial.flagsOf(id)
+    return flags[id]
+end
+
 function partial.reset()
     sent, flags = {}, {}
 end
