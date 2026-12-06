@@ -3,7 +3,7 @@
 Online co-op for **Cash Cleaner Simulator**. One player hosts their save, friends join it, and everyone works in the
 same world: carry and wash money together, run the machines, take orders, and share one account.
 
-Version 1.1.0. Unofficial fan mod, not affiliated with the game's developers. Back up your saves before playing
+Version 1.2.0. Unofficial fan mod, not affiliated with the game's developers. Back up your saves before playing
 (see [Saves](#saves)).
 
 ## Quick start
@@ -40,9 +40,9 @@ Version 1.1.0. Unofficial fan mod, not affiliated with the game's developers. Ba
 1. **Open the game's folder.** In Steam, right-click Cash Cleaner Simulator, then choose **Manage → Browse local
    files**. This folder holds `CashCleanerSimulator.exe` and a `CashCleanerSimulator` folder.
 2. **Pick a download** from the mod's page: the Files tab on Nexus Mods, or Releases on GitHub.
-   - `CashCleanerCoop-1.1.0-with-UE4SS.zip` if you have no other UE4SS mods. It contains UE4SS as the mod was
+   - `CashCleanerCoop-1.2.0-with-UE4SS.zip` if you have no other UE4SS mods. It contains UE4SS as the mod was
      tested with it.
-   - `CashCleanerCoop-1.1.0.zip` if UE4SS is already installed for this game.
+   - `CashCleanerCoop-1.2.0.zip` if UE4SS is already installed for this game.
 3. **Extract the archive into the game's folder.** It contains a `CashCleanerSimulator` folder that merges into the
    game's own. Allow replacing files if asked.
 4. **Check the install.** These must exist in the game's folder:

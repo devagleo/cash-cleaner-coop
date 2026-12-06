@@ -15,8 +15,9 @@
 -- cycle would burn the replicas inside. Conveyors: on or off, the belt's rollers turning; the replica moves nothing on
 -- its belt itself (the host's objects move there); their computer's monitor as the host's game sets it. Pneumatic mail:
 -- whether the system works, the door, a flight and the device's own capsule (the one that flies is the host's,
--- replicated). The money pig it feeds: its money and goal on its counters. UV lamps: on or off; switched with the lamp
--- in the guest's hands, the host's lamp is switched too.
+-- replicated). The money pig it feeds: its money and goal on its counters. UV lamps, the big one and the hand lamp: on
+-- or off, and a lit one lights up the UV ink here as on the host (see shineLamp); switched with the lamp in the guest's
+-- hands, the host's lamp is switched too.
 -- The guest's own presses on these machines do nothing locally (see coop_actions): the host acts on them, and the
 -- result comes back here.
 local util = require("coop_util")
@@ -95,7 +96,7 @@ local BIG_WASHER_DETERGENT = '(((TagName="Object.Property.Detergent.A"),99),((Ta
 local FURNACES = { BP_Furnace_C = true }
 local CONVEYORS = { BP_Conveyor_C = true }
 local MAILS = { BP_PneumaticMail_C = true }
-local LAMPS = { BP_UVLamp_Big_C = true }
+local LAMPS = { BP_UVLamp_Big_C = true, BP_UVLamp_C = true }
 -- A button, whose press goes to the host, and the monitor above it (see computerState).
 local CONSOLES = { BP_ConveyorComputer_C = true }
 -- An area's unlock computer (P48): its screen says what the area needs and costs, filled when the computer initializes,
@@ -812,10 +813,57 @@ local function applyMail(obj, desired, record)
     pcall(function() obj:UpdateHintWidgetVisibility() end)
 end
 
-local function applyLamp(obj, desired, record)
+-- The UV ink on money (marks, a real bill's strip) shows where a lit UV lamp shines: the game's UltravioletHub writes the
+-- lit lamps' places and reach into a material parameter collection (MPC_Ultraviolet) that the money's materials read. A
+-- lamp hands its emitter to the hub when it initializes, and the emitter takes its reach from the lamp's light (580 x
+-- 1.5 = 870); a replica never initializes, so the guest's hub knew no lamp and the emitter had no light: no mark lit up
+-- for a guest (P62, issue #1 on GitHub; 07.12 on the stand: the hub held 2 emitters on the host, none here). While a
+-- lamp is lit here, its emitter has its light and is in this world's hub; it is taken out when the lamp goes off or out
+-- of sight (a replica is hidden for a while before it goes), so that the hub never keeps one that is gone.
+local hubClass = nil -- the hub's class default object: native, it lives as long as the engine
+local lampIds = {} -- id -> true for each lamp whose state came here
+local litLamps = {} -- id -> { path, address } of a lamp whose emitter is in the hub here
+
+local function uvHubOf(obj)
+    hubClass = hubClass or StaticFindObject("/Script/CashCleanerSim.Default__UltravioletHub")
+    local hub = hubClass:Get(obj)
+    return hub and hub:IsValid() and hub or nil
+end
+
+local function hubHolds(hub, emitter)
+    local address, found = emitter:GetAddress(), false
+    hub.Emitters:ForEach(function(_, element)
+        local e = element:get()
+        if e:IsValid() and e:GetAddress() == address then found = true end
+    end)
+    return found
+end
+
+-- A lamp put out of sight still lit is darkened first and taken out on the next look: taken out shining, it left its
+-- place lit in the collection (the hub writes only what it holds).
+local function shineLamp(obj, id, lit)
+    local emitter = obj.UltravioletEmitter
+    local hub = emitter:IsValid() and uvHubOf(obj)
+    if not hub then return end
+    if lit then
+        if not emitter.ReferenceLightSource:IsValid() then emitter.ReferenceLightSource = obj.PointLight end
+        if not emitter.bEmissionEnabled then emitter:SetEmissionEnabled(true) end
+        if not hubHolds(hub, emitter) then hub:RegisterEmitter(emitter) end
+        litLamps[id] = { path = util.pathOf(obj), address = obj:GetAddress() }
+    elseif emitter.bEmissionEnabled and hubHolds(hub, emitter) then
+        emitter:SetEmissionEnabled(false)
+    else
+        if hubHolds(hub, emitter) then hub:UnregisterEmitter(emitter) end
+        litLamps[id] = nil
+    end
+end
+
+local function applyLamp(obj, desired, record, id)
     local on = desired.state == "1"
     if record.on ~= on or obj.bLightEnabled ~= on then obj:SetLightEnabled(on) end
     record.on = on
+    lampIds[id] = true
+    shineLamp(obj, id, on and not obj.bHidden)
 end
 
 -- The pig's money comes in on the host (AddMoneyStates: bank states the guest has none of): its amount and goal come
@@ -868,7 +916,7 @@ local function apply(id, ts, now)
     elseif MAILS[class] then
         ok, err = pcall(applyMail, obj, guest.desired[id], record)
     elseif LAMPS[class] then
-        ok, err = pcall(applyLamp, obj, guest.desired[id], record)
+        ok, err = pcall(applyLamp, obj, guest.desired[id], record, id)
     elseif PIGS[class] then
         ok, err = pcall(applyPig, obj, guest.desired[id], record)
     elseif CONSOLES[class] then
@@ -901,20 +949,40 @@ end)
 -- A UV lamp in the guest's hands is switched by a key, through its own ToggleLight (a blueprint function: the hook runs
 -- once it is done). The hook is registered when a lamp's class is first seen: blueprint classes load with the world. The
 -- class stays loaded once a replica of it is bound (see util.keepClassLoaded), and the hook with it.
-local lampHooked, nextLampLook = false, 0
+local lampHooks, nextLampLook = {}, 0 -- lamp class -> hooked
 
-local function hookLampToggle()
-    local lamp = util.findAll("BP_UVLamp_Big_C")[1]
-    if not lamp then return end
-    lampHooked = true
-    local path = util.pathOf(lamp:GetClass())
-    local ok, err = pcall(RegisterHook, path .. ":ToggleLight", function(ctx)
-        local obj = ctx:get()
-        local id = obj:IsValid() and objects.guestIdOf(obj)
-        local pc = id and localController()
-        if pc then net.toHost(pc, "LAMP", id .. " " .. (obj.bLightEnabled and "1" or "0")) end
-    end)
-    if not ok then util.log("UV lamp switch not hooked: " .. tostring(err)) end
+local function hookLampToggles()
+    for class in pairs(LAMPS) do
+        local lamp = not lampHooks[class] and util.findAll(class)[1]
+        if lamp then
+            lampHooks[class] = true
+            local path = util.pathOf(lamp:GetClass())
+            local ok, err = pcall(RegisterHook, path .. ":ToggleLight", function(ctx)
+                local obj = ctx:get()
+                local id = obj:IsValid() and objects.guestIdOf(obj)
+                local pc = id and localController()
+                if pc then net.toHost(pc, "LAMP", id .. " " .. (obj.bLightEnabled and "1" or "0")) end
+            end)
+            if not ok then util.log(class .. " switch not hooked: " .. tostring(err)) end
+        end
+    end
+end
+
+-- A lamp's sight changes without a state saying so: a lit lamp taken into a bag leaves the hub here, and comes back
+-- into it when it is taken out still lit.
+local function watchLamps()
+    for id in pairs(lampIds) do
+        local obj = objects.guestObject(id)
+        local desired = guest.desired[id]
+        local lit = obj and desired and desired.state == "1" and obj.bLightEnabled and not obj.bHidden
+        if lit and not litLamps[id] then
+            shineLamp(obj, id, true)
+        elseif not lit and litLamps[id] then
+            local ref = litLamps[id]
+            local shown = obj or util.resolve(ref.path, ref.address)
+            if shown then shineLamp(shown, id, false) else litLamps[id] = nil end
+        end
+    end
 end
 
 -- States that came before their replica was bound (or before the time subsystem was known) are applied here.
@@ -964,9 +1032,16 @@ local function unlockAreas(world)
 end
 
 function machines.guestTick(world, now)
-    if not lampHooked and now >= nextLampLook then
+    if now >= nextLampLook then
         nextLampLook = now + 5.0
-        pcall(hookLampToggle)
+        pcall(hookLampToggles)
+    end
+    if next(lampIds) ~= nil then
+        local ok, err = pcall(watchLamps)
+        if not ok and not guest.lampsFailed then
+            guest.lampsFailed = true
+            util.log("UV lamps: " .. tostring(err))
+        end
     end
     if now >= nextAreaLook then
         nextAreaLook = now + AREA_LOOK_INTERVAL
@@ -1027,6 +1102,7 @@ function machines.reset()
     guest.desired, guest.records, guest.dirty, guest.interactions, guest.belts = {}, {}, {}, {}, {}
     timeSubsystem, lastSpin = nil, nil
     guest.areasFailed, areaTags, nextAreaLook = nil, {}, 0
+    lampIds, litLamps, guest.lampsFailed = {}, {}, nil -- the hub goes with its world
 end
 
 return machines
