@@ -39,7 +39,7 @@ Version 1.2.0. Unofficial fan mod, not affiliated with the game's developers. Ba
 
 1. **Open the game's folder.** In Steam, right-click Cash Cleaner Simulator, then choose **Manage → Browse local
    files**. This folder holds `CashCleanerSimulator.exe` and a `CashCleanerSimulator` folder.
-2. **Pick a download** from the mod's page: the Files tab on Nexus Mods, or Releases on GitHub.
+2. **Pick a download** from [Releases on GitHub](https://github.com/devagleo/cash-cleaner-coop/releases/latest).
    - `CashCleanerCoop-1.2.0-with-UE4SS.zip` if you have no other UE4SS mods. It contains UE4SS as the mod was
      tested with it.
    - `CashCleanerCoop-1.2.0.zip` if UE4SS is already installed for this game.
@@ -105,6 +105,7 @@ This is for advanced users. It has not been tested over the internet.
 - A guest may sometimes see something out of sync. Leaving and joining again sends the whole world anew.
 - The workbench is not shared yet, and neither are the tools used at it: the foam spray, the sponge, the film and the
   knife.
+- A guest cannot pick up a money block wrapped in film.
 - Guests do not hear the host picking up or throwing objects.
 - Guests do not see water dripping from wet money.
 - Rarely, a guest's game crashes while joining. Start it again and join again.
@@ -117,6 +118,10 @@ Delete `CashCleanerSimulator\Binaries\Win64\ue4ss\Mods\CashCleanerCoop`. If you 
 use no other UE4SS mods, also delete `dwmapi.dll` and the `ue4ss` folder in `CashCleanerSimulator\Binaries\Win64`.
 
 ## Troubleshooting
+
+Report bugs and ask questions in [GitHub Issues](https://github.com/devagleo/cash-cleaner-coop/issues), or on the Cash
+Cleaner Simulator Discord: the mod's post is in #modding, and you can message its author directly. Pull requests are
+welcome.
 
 When you report a bug, attach the logs from the host and from the guest. They are in
 `CashCleanerSimulator\Binaries\Win64`:
