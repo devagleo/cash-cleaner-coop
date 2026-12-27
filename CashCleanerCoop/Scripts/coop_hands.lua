@@ -968,6 +968,14 @@ local function trayTakeFor(sender, trayId)
     -- them for the moment of the take and comes back after it.
     local pick = hostPawn and hostPawn:IsValid() and hostPawn.PickupComponent
     local held = pick and heldList(pick) or {}
+    local grabbed = #held > 0 and pick:IsGrabbedAnything()
+    -- With the host's phone open its hands are switched off: the sensor hands out nothing and a grab puts nothing back
+    -- (issue #2 on GitHub). They are on for the moment of the take; the phone stays as it is.
+    local pickupOn, grabOn
+    if pick then
+        pickupOn, grabOn = pick.PickupEnabledStat.Value, pick.GrabEnabledStat.Value
+        pick.PickupEnabledStat.Value, pick.GrabEnabledStat.Value = true, true
+    end
     for _, obj in ipairs(held) do pick:Drop(obj, false, true, REPLACED, false) end
     sensor:Pickup({ tray:K2_GetRootComponent() })
     local made = {}
@@ -977,7 +985,9 @@ local function trayTakeFor(sender, trayId)
     for _, obj in ipairs(made) do
         if heldBy(hostPawn, obj) then hostPawn.PickupComponent:Drop(obj, false, true, REPLACED, false) end
     end
-    if #held == 1 then pick:Pickup(held, 0, true) elseif #held > 1 then pick:Grab(held) end
+    -- What was grabbed goes back by a grab: a pickup takes one bill out of a pile and leaves the rest on the floor.
+    if grabbed or #held > 1 then pick:Grab(held) elseif #held == 1 then pick:Pickup(held, 0, true) end
+    if pick then pick.PickupEnabledStat.Value, pick.GrabEnabledStat.Value = pickupOn, grabOn end
     -- Nothing made (P57, 04.11: fifteen clicks on a Tier2 tray, nothing out): what the sensor answers and what the host's
     -- own hands hold, which it serves.
     local why = ""
